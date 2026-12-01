@@ -63,8 +63,8 @@ leaving the existing boot area in place.
 Sequential and `--two-phase` modes read a gzip image through its CRC and size
 trailer, so a truncated or corrupt `.sdimg.gz` fails instead of being reported
 as a successful partial write. In `--two-phase` mode this is detected in phase
-A, before the boot area is written. Bmap mode detects truncation through the
-per-range checksums.
+A, before the boot area is written. Bmap mode fails in phase A if the image
+ends before every mapped range has been read, regardless of checksum type.
 
 ## Build
 

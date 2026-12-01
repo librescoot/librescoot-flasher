@@ -525,43 +525,41 @@ func bmapPass(src io.Reader, dev io.WriteSeeker, bmap bmapXML, bs int64, bootByt
 			if readSize > rangeRemaining {
 				readSize = rangeRemaining
 			}
-			n, readErr := io.ReadFull(src, buf[:readSize])
-			if n > 0 {
-				if h != nil {
-					h.Write(buf[:n])
-				}
-				if writeStart < writeEnd {
-					chunkStart := rangeOffset
-					chunkEnd := chunkStart + int64(n)
-					inS := writeStart
-					if chunkStart > inS {
-						inS = chunkStart
-					}
-					inE := writeEnd
-					if chunkEnd < inE {
-						inE = chunkEnd
-					}
-					if inS < inE {
-						off := inS - chunkStart
-						length := inE - inS
-						if _, err := dev.Write(buf[off : off+length]); err != nil {
-							return phaseWritten, checksumErrors, fmt.Errorf("write at offset %d: %w", inS, err)
-						}
-						phaseWritten += length
-						cumulative += length
-						progress(cumulative)
-					}
-				}
-				srcPos += int64(n)
-				rangeOffset += int64(n)
-				rangeRemaining -= int64(n)
-			}
-			if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-				break
-			}
+			n, eof, readErr := readBlock(src, buf[:readSize])
 			if readErr != nil {
 				return phaseWritten, checksumErrors, fmt.Errorf("read at offset %d: %w", rangeOffset, readErr)
 			}
+			if eof && int64(n) < readSize {
+				return phaseWritten, checksumErrors, fmt.Errorf("image ends at offset %d inside range %s", rangeOffset+int64(n), strings.TrimSpace(rng.Value))
+			}
+			if h != nil {
+				h.Write(buf[:n])
+			}
+			if writeStart < writeEnd {
+				chunkStart := rangeOffset
+				chunkEnd := chunkStart + int64(n)
+				inS := writeStart
+				if chunkStart > inS {
+					inS = chunkStart
+				}
+				inE := writeEnd
+				if chunkEnd < inE {
+					inE = chunkEnd
+				}
+				if inS < inE {
+					off := inS - chunkStart
+					length := inE - inS
+					if _, err := dev.Write(buf[off : off+length]); err != nil {
+						return phaseWritten, checksumErrors, fmt.Errorf("write at offset %d: %w", inS, err)
+					}
+					phaseWritten += length
+					cumulative += length
+					progress(cumulative)
+				}
+			}
+			srcPos += int64(n)
+			rangeOffset += int64(n)
+			rangeRemaining -= int64(n)
 		}
 
 		// Per-range checksum is only meaningful in Phase A where we

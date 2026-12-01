@@ -8,7 +8,7 @@ Part of the [Librescoot](https://librescoot.org/) open-source platform.
 
 - Sparse writes via bmap (only mapped blocks written)
 - Two-phase safe flash (partitions first, boot area last)
-- Gzip decompression on-the-fly
+- Gzip decompression on-the-fly, with truncated or corrupt streams rejected
 - SHA256 verification of bmap source ranges
 - Direct-I/O readback verification of boot-critical mapped ranges
 - Machine-readable write and verification progress on stderr
@@ -56,7 +56,15 @@ ERROR: <message>          # emitted on failure
 Two-phase bmap mode emits `PHASE:write`, `PHASE:A`, `PHASE:B`, and
 `PHASE:verify`. A successful bmap flash has both durable writes and verified
 readback of every mapped range that starts within the first 24 MiB (including
-reasonably sized ranges that cross that boundary).
+reasonably sized ranges that cross that boundary). If any source range fails
+its bmap checksum in phase A, the flasher exits with an error before phase B,
+leaving the existing boot area in place.
+
+Sequential and `--two-phase` modes read a gzip image through its CRC and size
+trailer, so a truncated or corrupt `.sdimg.gz` fails instead of being reported
+as a successful partial write. In `--two-phase` mode this is detected in phase
+A, before the boot area is written. Bmap mode detects truncation through the
+per-range checksums.
 
 ## Build
 

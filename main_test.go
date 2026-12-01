@@ -2,8 +2,13 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -86,5 +91,181 @@ func TestVerifyBmapReadbackChecksSmallBoundaryCrossingRange(t *testing.T) {
 	}
 	if len(mismatches) != 0 {
 		t.Fatalf("unexpected mismatches: %v", mismatches)
+	}
+}
+
+func writeGzip(t *testing.T, path string, data []byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func randomData(n int) []byte {
+	data := make([]byte, n)
+	rand.New(rand.NewSource(1)).Read(data)
+	return data
+}
+
+func copyImageFile(t *testing.T, path string) ([]byte, error) {
+	t.Helper()
+	src, err := openImage(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	var dst bytes.Buffer
+	_, err = copyImage(&dst, src, make([]byte, 64*1024), -1)
+	return dst.Bytes(), err
+}
+
+func TestCopyImageAcceptsCompleteGzip(t *testing.T) {
+	data := randomData(1<<20 + 1234)
+	path := filepath.Join(t.TempDir(), "image.sdimg.gz")
+	writeGzip(t, path, data)
+
+	got, err := copyImageFile(t, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("copied %d bytes, want %d identical bytes", len(got), len(data))
+	}
+}
+
+func TestCopyImageRejectsTruncatedGzip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "image.sdimg.gz")
+	writeGzip(t, path, randomData(1<<20))
+	gz, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cut := range []int{len(gz) / 2, len(gz) - 4} {
+		if err := os.WriteFile(path, gz[:cut], 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := copyImageFile(t, path); err == nil {
+			t.Fatalf("truncated to %d of %d bytes: copy succeeded", cut, len(gz))
+		}
+	}
+}
+
+func TestCopyImageAcceptsShortFinalRawBlock(t *testing.T) {
+	data := randomData(3*64*1024 + 512)
+	path := filepath.Join(t.TempDir(), "image.sdimg")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := copyImageFile(t, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("copied %d bytes, want %d identical bytes", len(got), len(data))
+	}
+}
+
+func newFakeDevice(t *testing.T, size int64, fill byte) *os.File {
+	t.Helper()
+	dev, err := os.Create(filepath.Join(t.TempDir(), "device"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dev.Close() })
+	if _, err := dev.Write(bytes.Repeat([]byte{fill}, int(size))); err != nil {
+		t.Fatal(err)
+	}
+	return dev
+}
+
+func readDevice(t *testing.T, dev *os.File, off, n int64) []byte {
+	t.Helper()
+	buf := make([]byte, n)
+	if _, err := dev.ReadAt(buf, off); err != nil {
+		t.Fatal(err)
+	}
+	return buf
+}
+
+func TestWriteTwoPhaseRejectsTruncatedGzipBeforeBootArea(t *testing.T) {
+	const bootBytes = blockSize
+	data := randomData(3 * blockSize)
+	path := filepath.Join(t.TempDir(), "image.sdimg.gz")
+	writeGzip(t, path, data)
+	gz, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, gz[:len(gz)*3/4], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dev := newFakeDevice(t, bootBytes, 0xee)
+
+	if err := writeTwoPhase(path, dev, bootBytes); err == nil {
+		t.Fatal("two-phase write of truncated gzip succeeded")
+	}
+	if !bytes.Equal(readDevice(t, dev, 0, bootBytes), bytes.Repeat([]byte{0xee}, bootBytes)) {
+		t.Fatal("boot area was written")
+	}
+}
+
+func TestWriteTwoPhaseWritesCompleteGzip(t *testing.T) {
+	const bootBytes = blockSize
+	data := randomData(3*blockSize + 4096)
+	path := filepath.Join(t.TempDir(), "image.sdimg.gz")
+	writeGzip(t, path, data)
+	dev := newFakeDevice(t, 0, 0)
+
+	if err := writeTwoPhase(path, dev, bootBytes); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readDevice(t, dev, 0, int64(len(data))), data) {
+		t.Fatal("device contents differ from image")
+	}
+}
+
+func TestWriteBmapPhasesSkipsBootAreaAfterSourceChecksumError(t *testing.T) {
+	const bs = int64(4096)
+	bootBlock := bytes.Repeat([]byte{0x11}, int(bs))
+	path := filepath.Join(t.TempDir(), "image.sdimg")
+	img, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := img.Write(bootBlock); err != nil {
+		t.Fatal(err)
+	}
+	firstRootBlock := bootAreaBytes / bs
+	if err := img.Truncate(bootAreaBytes + bs); err != nil {
+		t.Fatal(err)
+	}
+	img.Close()
+
+	bmap := bmapXML{
+		ChecksumType: "sha256",
+		BlocksCount:  firstRootBlock + 1,
+		BlockMap: bmapBlockMap{Ranges: []bmapRange{
+			{Value: "0", Chksum: checksum(bootBlock)},
+			{Value: strconv.FormatInt(firstRootBlock, 10), Chksum: checksum([]byte("not this block"))},
+		}},
+	}
+	dev := newFakeDevice(t, bs, 0xee)
+
+	if _, writtenB, err := writeBmapPhases(path, dev, bmap, bs); err == nil {
+		t.Fatal("bmap write with source checksum error succeeded")
+	} else if writtenB != 0 {
+		t.Fatalf("phase B wrote %d bytes", writtenB)
+	}
+	if !bytes.Equal(readDevice(t, dev, 0, bs), bytes.Repeat([]byte{0xee}, int(bs))) {
+		t.Fatal("boot area was written")
 	}
 }

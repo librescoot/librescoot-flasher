@@ -144,22 +144,9 @@ func flashSequential(imagePath, devicePath string) error {
 		return fmt.Errorf("allocating device buffer: %w", err)
 	}
 	defer releaseBuf()
-	var totalWritten int64
-	for {
-		n, readErr := io.ReadFull(src, buf)
-		if n > 0 {
-			if _, err := dev.Write(buf[:n]); err != nil {
-				return fmt.Errorf("write at offset %d: %w", totalWritten, err)
-			}
-			totalWritten += int64(n)
-			progress(totalWritten)
-		}
-		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-			break
-		}
-		if readErr != nil {
-			return fmt.Errorf("read: %w", readErr)
-		}
+	totalWritten, err := copyImage(dev, src, buf, -1)
+	if err != nil {
+		return err
 	}
 
 	if err := syncDevicePlatform(dev); err != nil {
@@ -173,6 +160,46 @@ func flashSequential(imagePath, devicePath string) error {
 	return nil
 }
 
+// readBlock fills buf like io.ReadFull but reports only io.EOF from src as a
+// clean end of input. gzip returns io.EOF after verifying its CRC and size
+// trailer and io.ErrUnexpectedEOF for a truncated stream, which stays an error.
+func readBlock(src io.Reader, buf []byte) (n int, eof bool, err error) {
+	for n < len(buf) {
+		m, err := src.Read(buf[n:])
+		n += m
+		if err == io.EOF {
+			return n, true, nil
+		}
+		if err != nil {
+			return n, false, err
+		}
+	}
+	return n, false, nil
+}
+
+// copyImage copies src to dst in len(buf) blocks until src ends cleanly or,
+// with limit >= 0, at least limit bytes have been written.
+func copyImage(dst io.Writer, src io.Reader, buf []byte, limit int64) (int64, error) {
+	var written int64
+	for limit < 0 || written < limit {
+		n, eof, err := readBlock(src, buf)
+		if err != nil {
+			return written, fmt.Errorf("read after %d bytes: %w", written, err)
+		}
+		if n > 0 {
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return written, fmt.Errorf("write after %d bytes: %w", written, err)
+			}
+			written += int64(n)
+			progress(written)
+		}
+		if eof {
+			break
+		}
+	}
+	return written, nil
+}
+
 // flashTwoPhase writes partitions first (skip boot area), then boot area last.
 func flashTwoPhase(imagePath, devicePath string, bootBlocks int) error {
 	bootBytes := int64(bootBlocks) * blockSize
@@ -184,92 +211,65 @@ func flashTwoPhase(imagePath, devicePath string, bootBlocks int) error {
 	}
 	defer dev.Close()
 
-	// Phase A: write everything after boot area
-	fmt.Fprintf(os.Stderr, "PHASE:A\n")
-	src, err := openImage(imagePath)
-	if err != nil {
+	if err := writeTwoPhase(imagePath, dev, bootBytes); err != nil {
 		return err
 	}
-	// Skip boot area in source
-	if _, err := io.CopyN(io.Discard, src, bootBytes); err != nil {
-		src.Close()
-		return fmt.Errorf("skipping boot area in source: %w", err)
+	if err := finishDevicePlatform(dev); err != nil {
+		return fmt.Errorf("protecting device after write: %w", err)
 	}
-	// Seek device past boot area
-	if _, err := dev.Seek(bootBytes, io.SeekStart); err != nil {
-		src.Close()
-		return fmt.Errorf("seeking device: %w", err)
-	}
+	return nil
+}
 
+// writeTwoPhase writes the whole image past bootBytes, syncs, and only then
+// writes the boot area. Phase A reads the source to its end, so a truncated or
+// corrupt gzip stream fails before the boot area is touched.
+func writeTwoPhase(imagePath string, dev *os.File, bootBytes int64) error {
 	buf, releaseBuf, err := allocDeviceBuffer(blockSize)
 	if err != nil {
 		return fmt.Errorf("allocating device buffer: %w", err)
 	}
 	defer releaseBuf()
-	var written int64
-	for {
-		n, readErr := io.ReadFull(src, buf)
-		if n > 0 {
-			if _, err := dev.Write(buf[:n]); err != nil {
-				src.Close()
-				return fmt.Errorf("phase A write: %w", err)
-			}
-			written += int64(n)
-			progress(written)
-		}
-		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-			break
-		}
-		if readErr != nil {
-			src.Close()
-			return fmt.Errorf("phase A read: %w", readErr)
-		}
-	}
-	src.Close()
-	syncDevicePlatform(dev)
-	progressFinal(written)
-	fmt.Fprintf(os.Stderr, "Phase A: %d bytes written\n", written)
 
-	// Phase B: write boot area
-	fmt.Fprintf(os.Stderr, "PHASE:B\n")
-	src, err = openImage(imagePath)
+	fmt.Fprintf(os.Stderr, "PHASE:A\n")
+	src, err := openImage(imagePath)
 	if err != nil {
 		return err
 	}
+	defer src.Close()
+	if _, err := io.CopyN(io.Discard, src, bootBytes); err != nil {
+		return fmt.Errorf("skipping boot area in source: %w", err)
+	}
+	if _, err := dev.Seek(bootBytes, io.SeekStart); err != nil {
+		return fmt.Errorf("seeking device: %w", err)
+	}
+	written, err := copyImage(dev, src, buf, -1)
+	if err != nil {
+		return fmt.Errorf("phase A: %w", err)
+	}
+	if err := syncDevicePlatform(dev); err != nil {
+		return fmt.Errorf("sync after phase A: %w", err)
+	}
+	progressFinal(written)
+	fmt.Fprintf(os.Stderr, "Phase A: %d bytes written\n", written)
+
+	fmt.Fprintf(os.Stderr, "PHASE:B\n")
+	srcB, err := openImage(imagePath)
+	if err != nil {
+		return err
+	}
+	defer srcB.Close()
 	if _, err := dev.Seek(0, io.SeekStart); err != nil {
-		src.Close()
 		return fmt.Errorf("seeking device to start: %w", err)
 	}
-
-	written = 0
-	for written < bootBytes {
-		n, readErr := io.ReadFull(src, buf)
-		if n > 0 {
-			if _, err := dev.Write(buf[:n]); err != nil {
-				src.Close()
-				return fmt.Errorf("phase B write: %w", err)
-			}
-			written += int64(n)
-			progress(written)
-		}
-		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-			break
-		}
-		if readErr != nil {
-			src.Close()
-			return fmt.Errorf("phase B read: %w", readErr)
-		}
+	written, err = copyImage(dev, srcB, buf, bootBytes)
+	if err != nil {
+		return fmt.Errorf("phase B: %w", err)
 	}
-	src.Close()
 	if err := syncDevicePlatform(dev); err != nil {
 		return fmt.Errorf("sync after phase B: %w", err)
 	}
-	if err := finishDevicePlatform(dev); err != nil {
-		return fmt.Errorf("protecting device after write: %w", err)
-	}
 	progressFinal(written)
 	fmt.Fprintf(os.Stderr, "Phase B: %d bytes written (boot area)\n", written)
-
 	return nil
 }
 
@@ -335,6 +335,9 @@ func flashWithBmap(imagePath, bmapPath, devicePath string) error {
 	if err := xml.Unmarshal(bmapData, &bmap); err != nil {
 		return fmt.Errorf("parsing bmap: %w", err)
 	}
+	if bmap.BlocksCount <= 0 {
+		return fmt.Errorf("invalid bmap: BlocksCount %d", bmap.BlocksCount)
+	}
 
 	mappedBytes := bmap.MappedBlocksCount * bmap.BlockSize
 	fmt.Fprintf(os.Stderr, "TOTAL:%d\n", mappedBytes)
@@ -354,36 +357,10 @@ func flashWithBmap(imagePath, bmapPath, devicePath string) error {
 	}
 	defer dev.Close()
 
-	// Phase A: non-boot area, hash every range.
 	fmt.Fprintf(os.Stderr, "PHASE:write\n")
-	fmt.Fprintf(os.Stderr, "PHASE:A\n")
-	srcA, err := openImage(imagePath)
-	if err != nil {
-		return fmt.Errorf("opening image (phase A): %w", err)
-	}
-	writtenA, sourceChecksumErrors, err := bmapPass(srcA, dev, bmap, bs, bootAreaBytes, false, 0)
-	srcA.Close()
+	writtenA, writtenB, err := writeBmapPhases(imagePath, dev, bmap, bs)
 	if err != nil {
 		return err
-	}
-	if err := syncDevicePlatform(dev); err != nil {
-		return fmt.Errorf("sync after phase A: %w", err)
-	}
-	fmt.Fprintf(os.Stderr, "Phase A: %d bytes written\n", writtenA)
-
-	// Phase B: boot area only.
-	fmt.Fprintf(os.Stderr, "PHASE:B\n")
-	srcB, err := openImage(imagePath)
-	if err != nil {
-		return fmt.Errorf("opening image (phase B): %w", err)
-	}
-	defer srcB.Close()
-	writtenB, _, err := bmapPass(srcB, dev, bmap, bs, bootAreaBytes, true, writtenA)
-	if err != nil {
-		return err
-	}
-	if err := syncDevicePlatform(dev); err != nil {
-		return fmt.Errorf("sync after phase B: %w", err)
 	}
 
 	// Read the boot-critical mapped ranges back through the same direct-I/O
@@ -410,15 +387,52 @@ func flashWithBmap(imagePath, bmapPath, devicePath string) error {
 	fmt.Fprintf(os.Stderr, "Phase B: %d bytes written (boot area)\n", writtenB)
 	fmt.Fprintf(os.Stderr, "Written %d bytes (%d mapped blocks)\n", totalWritten, bmap.MappedBlocksCount)
 
-	if sourceChecksumErrors > 0 || len(deviceMismatches) > 0 {
+	if len(deviceMismatches) > 0 {
 		return fmt.Errorf(
-			"checksum errors: source=%d device=%d%s",
-			sourceChecksumErrors,
+			"checksum errors: device=%d%s",
 			len(deviceMismatches),
 			formatRangeFailures(deviceMismatches, 5),
 		)
 	}
 	return nil
+}
+
+// writeBmapPhases runs Phase A, syncs, and runs Phase B only if every source
+// range matched its bmap checksum, so a corrupt image or mismatched bmap never
+// gets a fresh boot area on top of it.
+func writeBmapPhases(imagePath string, dev *os.File, bmap bmapXML, bs int64) (int64, int64, error) {
+	fmt.Fprintf(os.Stderr, "PHASE:A\n")
+	srcA, err := openImage(imagePath)
+	if err != nil {
+		return 0, 0, fmt.Errorf("opening image (phase A): %w", err)
+	}
+	writtenA, sourceChecksumErrors, err := bmapPass(srcA, dev, bmap, bs, bootAreaBytes, false, 0)
+	srcA.Close()
+	if err != nil {
+		return writtenA, 0, err
+	}
+	if err := syncDevicePlatform(dev); err != nil {
+		return writtenA, 0, fmt.Errorf("sync after phase A: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "Phase A: %d bytes written\n", writtenA)
+	if sourceChecksumErrors > 0 {
+		return writtenA, 0, fmt.Errorf("source checksum errors in %d ranges, boot area not written", sourceChecksumErrors)
+	}
+
+	fmt.Fprintf(os.Stderr, "PHASE:B\n")
+	srcB, err := openImage(imagePath)
+	if err != nil {
+		return writtenA, 0, fmt.Errorf("opening image (phase B): %w", err)
+	}
+	defer srcB.Close()
+	writtenB, _, err := bmapPass(srcB, dev, bmap, bs, bootAreaBytes, true, writtenA)
+	if err != nil {
+		return writtenA, writtenB, err
+	}
+	if err := syncDevicePlatform(dev); err != nil {
+		return writtenA, writtenB, fmt.Errorf("sync after phase B: %w", err)
+	}
+	return writtenA, writtenB, nil
 }
 
 // bmapPass walks the bmap ranges once. When bootPass is false (Phase A)
